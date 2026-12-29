@@ -107,3 +107,125 @@ const values = page.renderVals();
 document.querySelectorAll('[data-ref]').forEach((el) => values[el.dataset.ref](el));
 document.querySelectorAll('[data-click]').forEach((el) => el.addEventListener('click', values[el.dataset.click]));
 page.componentDidMount();
+
+// Anonymous receipts on the hosted copy only. No page URL, referrer or storage.
+(() => {
+  if (location.origin !== 'https://nous-coverletter.roomxvi.com' ||
+      !['/', '/index.html'].includes(location.pathname) || navigator.webdriver) return;
+  const probe = /fraya_verify|\bqa\b|verify|test|preview|monitor|probe|curl|bot|crawler|headless|lighthouse|automated|playwright|selenium/i;
+  for (const [key, value] of new URLSearchParams(location.search)) {
+    if (probe.test(key) || probe.test(value)) return;
+  }
+  if (probe.test(location.hash)) return;
+
+  function record(event) {
+    if (document.visibilityState !== 'visible') return;
+    fetch('/_nous?e=' + event, {
+      mode: 'same-origin', credentials: 'omit', referrerPolicy: 'no-referrer',
+      cache: 'no-store', redirect: 'error', keepalive: true
+    }).catch(() => {}); // Never interrupt the letter or retry a possible receipt.
+  }
+
+  const scroller = page.r.scroller;
+  // Estimated active time, not elapsed time or proof of reading. Only count
+  // short foreground samples within 30 seconds of a trusted interaction.
+  const milestones = [15, 30, 60, 120];
+  let active = 0, last, wall, deadline, timer = null, away = false;
+  function foreground() {
+    return !away && document.visibilityState === 'visible' && document.hasFocus();
+  }
+  function pause() {
+    clearInterval(timer);
+    timer = null;
+  }
+  function sample() {
+    const now = performance.now(), clock = Date.now();
+    // On some devices only the wall clock advances during sleep. Discard
+    // gaps on either clock and require fresh input before resuming.
+    if (!foreground() || now - last > 2500 || clock - wall > 2500 || clock < wall) {
+      pause();
+      return;
+    }
+    active += Math.min(now, deadline) - last;
+    last = now;
+    wall = clock;
+    if (active >= milestones[0] * 1000) record('t' + milestones.shift());
+    if (now >= deadline || !milestones.length) pause();
+  }
+  function engage(e) {
+    if (!e.isTrusted || e.repeat || !foreground() || !milestones.length) return;
+    if (timer !== null) sample();
+    if (!milestones.length) return;
+    if (timer === null) {
+      last = performance.now();
+      wall = Date.now();
+      timer = setInterval(sample, 1000);
+    }
+    deadline = last + 30000;
+  }
+  for (const type of ['pointerdown', 'keydown', 'wheel', 'touchmove', 'click']) {
+    document.addEventListener(type, engage, { passive: true, capture: true });
+  }
+  window.addEventListener('blur', pause);
+  document.addEventListener('visibilitychange', pause);
+  window.addEventListener('pagehide', () => { away = true; pause(); });
+  window.addEventListener('pageshow', () => { away = false; });
+
+  const remaining = new Set([25, 50, 75, 100]);
+  // A passive wheel listener can see the *new* position on the compositor.
+  // Keep the last scroll sample, even for movements we mustn't count.
+  let previous = scroller.scrollTop, until = 0;
+  function stop() { until = 0; }
+  function intent(e) {
+    if (!e.isTrusted || e.defaultPrevented) return;
+    until = performance.now() + 1500;
+  }
+  scroller.addEventListener('wheel', e => { if (e.deltaY && !e.ctrlKey) intent(e); }, { passive: true });
+  scroller.addEventListener('touchmove', intent, { passive: true });
+  scroller.addEventListener('pointerdown', e => {
+    if (e.target === scroller && e.offsetX >= scroller.clientWidth) intent(e);
+  });
+  scroller.addEventListener('keydown', e => {
+    if (['ArrowDown', 'PageDown', 'End', ' '].includes(e.key) &&
+        !(e.key === ' ' && e.target.closest('button,summary'))) intent(e);
+    else stop();
+  });
+  // Programmatic jumps, focus changes and expanding disclosures aren't scrolling.
+  scroller.addEventListener('click', stop, true);
+  scroller.addEventListener('focusin', stop);
+  scroller.addEventListener('scrollend', stop);
+  document.addEventListener('visibilitychange', stop);
+  scroller.addEventListener('scroll', () => {
+    const from = previous;
+    const top = Math.max(0, scroller.scrollTop);
+    previous = top;
+    if (performance.now() >= until) return;
+    const range = scroller.scrollHeight - scroller.clientHeight;
+    for (const depth of remaining) {
+      const threshold = depth === 100 ? range - 1 : range * depth / 100;
+      if (from < threshold && top >= threshold) {
+        remaining.delete(depth);
+        record('s' + depth);
+      }
+    }
+    until = performance.now() + 1500; // include momentum
+  }, { passive: true });
+
+  scroller.querySelector('[data-click="skip"]').addEventListener('click', e => {
+    previous = scroller.scrollTop; // skip already moved the scroller
+    if (e.isTrusted) record('letter');
+  });
+  // The wax seal and text are children of the same native summary.
+  const note = scroller.querySelector('.fl-note details');
+  // Native toggle events can coalesce a rapid open/close. Observe the actual
+  // attribute transition after a trusted activation, not a click count.
+  note.querySelector('summary').addEventListener('click', e => {
+    if (!e.isTrusted || e.defaultPrevented || note.open) return;
+    const change = new MutationObserver(() => {
+      change.disconnect();
+      if (!e.defaultPrevented && note.open) record('note');
+    });
+    change.observe(note, { attributes: true, attributeFilter: ['open'] });
+    setTimeout(() => change.disconnect(), 0); // don't arm a later script-open
+  });
+})();
